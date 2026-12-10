@@ -31,13 +31,22 @@ $ValidationPrompts = @{
     xsa  = '(?:\[admin@[^\]\r\n]+\](?:\[[^\]\r\n]+\])+#|xsa(?:[ /._-][\w .-]+)?[>#])'
 }
 
+$PasswordPrompts = @{
+    'current password' = '(?:(?:enter )?(?:(?:current|old)(?: UNIX)? password|\(current\) (?:UNIX )?password))'
+    'new password' = '(?:(?:enter (?:a |your )?)?new (?:UNIX )?password)'
+    'password confirmation' = '(?:(?:retype|repeat|re-enter|confirm) (?:your |the )?new (?:UNIX )?password)'
+}
+$PasswordFailure = 'authentication token manipulation error|password (?:is )?unchanged|(?:current |old )?password (?:is )?incorrect|(?:authentication|password change) fail(?:ed|ure)|configured password was not accepted|access denied|sorry, try again'
+
 function Get-DeviceSteps([string]$Choice) {
     # Delay before each write, payload, and optional prompt expected after the write.
     # <Enter> is a single carriage return. Delays remain minimum pacing between writes.
     switch ($Choice) {
         '1' {
-            @(1200, '<Enter>'), @(0, '<Current>'), @(300, '<Enter>'),
-            @(300, '<New><Enter>'), @(300, '<New><Enter>'), @(300, '<Enter>')
+            @(0, '', 'current password'),
+            @(0, '<Current><Enter>', 'new password'),
+            @(0, '<New><Enter>', 'password confirmation'),
+            @(0, '<New><Enter>', 'password result')
         }
         '2' {
             @(1100, '<Enter>', 'Main'), @(100, 'time show local<Enter>', 'Main'),
@@ -91,74 +100,157 @@ function Get-DeviceHostKey([string]$Ip) {
     }
 }
 
-function Read-DeviceOutput($Channels) {
+function Write-DeviceOutput($Channel, [string]$Text) {
+    $writer = if ($Channel.IsError) { [Console]::Error } else { [Console]::Out }
+    $writer.Write($Text)
+    $writer.Flush()
+}
+
+function Read-DeviceOutput($Channels, [regex]$SecretPattern) {
     # One outstanding read per stream. Consume each chunk once, even during cleanup.
     foreach ($channel in $Channels) {
         if ($null -eq $channel.Pending -or -not $channel.Pending.IsCompleted) { continue }
         $count = $channel.Pending.GetAwaiter().GetResult()
         if ($count -eq 0) {
             $channel.Pending = $null
+            if ($channel.DisplayTail) { Write-DeviceOutput $channel '[redacted]' }
             continue
         }
         $chunk = [string]::new($channel.Buffer, 0, $count)
         $channel.Pending = $channel.Reader.ReadAsync($channel.Buffer, 0, $channel.Buffer.Length)
-        if ($channel.IsError) {
-            [Console]::Error.Write($chunk)
-            [Console]::Error.Flush()
+        if ($SecretPattern) {
+            $channel.Tail += $chunk
+            if ($channel.Tail.Length -gt 8192) {
+                $channel.Tail = $channel.Tail.Substring($channel.Tail.Length - 8192)
+            }
+            if ($channel.Tail -match $PasswordFailure) { $channel.Rejected = $true }
+
+            # Keep an incomplete password prefix until the next chunk settles it.
+            $display = $channel.DisplayTail + $chunk
+            $channel.DisplayTail = ''
+            $display = $SecretPattern.Replace($display, {
+                param($match)
+                if ($match.Groups['partial'].Success) {
+                    $channel.DisplayTail = $match.Value
+                    return ''
+                }
+                return '[redacted]'
+            })
+            Write-DeviceOutput $channel $display
         } else {
-            [Console]::Out.Write($chunk)
-            [Console]::Out.Flush()
-            $chunk
+            Write-DeviceOutput $channel $chunk
+            if (-not $channel.IsError) { $chunk }
         }
     }
 }
 
-function Invoke-PromptedDevicePlan($Process, [object[]]$Steps, [Text.Encoding]$Encoding, [switch]$Poweroff) {
-    $operation = if ($Poweroff) { 'Poweroff' } else { 'Validation' }
+function Invoke-PromptedDevicePlan(
+    $Process, [object[]]$Steps, [Text.Encoding]$Encoding, [string]$Mode,
+    [string]$Current, [string]$New
+) {
+    $Poweroff = $Mode -eq 'Poweroff'
+    $private = $Mode -in 'Password', 'VerifyPassword'
+    $secretPattern = $null
+    if ($private) {
+        $secrets = @($Current, $New | Where-Object { $_ } | Sort-Object -Property Length -Descending)
+        $literal = ($secrets | ForEach-Object { [regex]::Escape($_) }) -join '|'
+        $prefixes = foreach ($secret in $secrets) {
+            for ($length = $secret.Length - 1; $length -gt 0; $length--) {
+                [regex]::Escape($secret.Substring(0, $length))
+            }
+        }
+        $pattern = "(?:$literal)"
+        if ($prefixes) { $pattern = "(?<partial>(?:$($prefixes -join '|'))\z)|$pattern" }
+        $secretPattern = [regex]::new($pattern)
+    }
+    $operation = if ($private) { 'password operation' } else { $Mode }
+    $failureMessage = 'The device rejected the password operation (password unchanged, authentication error, or password rejected).'
+    $escapePattern = '\x1B(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1B]*(?:\x07|\x1B\\))'
     $inputStream = $Process.StandardInput.BaseStream
     $channels = @(
-        @{ Reader = $Process.StandardOutput; Buffer = [char[]]::new(4096); IsError = $false; Pending = $null },
-        @{ Reader = $Process.StandardError; Buffer = [char[]]::new(4096); IsError = $true; Pending = $null }
+        @{ Reader = $Process.StandardOutput; Buffer = [char[]]::new(4096); IsError = $false; Pending = $null; Tail = ''; DisplayTail = ''; Rejected = $false },
+        @{ Reader = $Process.StandardError; Buffer = [char[]]::new(4096); IsError = $true; Pending = $null; Tail = ''; DisplayTail = ''; Rejected = $false }
     )
     try {
         foreach ($channel in $channels) {
             $channel.Pending = $channel.Reader.ReadAsync($channel.Buffer, 0, $channel.Buffer.Length)
         }
         foreach ($step in $Steps) {
-            $delay = [Diagnostics.Stopwatch]::StartNew()
-            do {
-                $null = Read-DeviceOutput $channels
-                if ($Process.HasExited) { throw "Plink disconnected before $operation completed (code $($Process.ExitCode))." }
-                if ($delay.ElapsedMilliseconds -lt $step[0]) { Start-Sleep -Milliseconds 10 }
-            } while ($delay.ElapsedMilliseconds -lt $step[0])
+            if ($step[1]) {
+                $delay = [Diagnostics.Stopwatch]::StartNew()
+                do {
+                    $null = Read-DeviceOutput $channels -SecretPattern $secretPattern
+                    if ($private -and ($channels[0].Rejected -or $channels[1].Rejected)) { throw $failureMessage }
+                    if ($Process.HasExited) { throw "Plink disconnected before $operation completed (code $($Process.ExitCode))." }
+                    if ($delay.ElapsedMilliseconds -lt $step[0]) { Start-Sleep -Milliseconds 10 }
+                } while ($delay.ElapsedMilliseconds -lt $step[0])
 
-            $bytes = $Encoding.GetBytes($step[1].Replace('<Enter>', "`r"))
-            $inputStream.Write($bytes, 0, $bytes.Length)
-            $inputStream.Flush()
+                if ($private) {
+                    $channels[0].Tail = ''
+                    $channels[1].Tail = ''
+                }
+                $payload = switch ($step[1]) {
+                    '<Current><Enter>' { $Current + "`r" }
+                    '<New><Enter>' { $New + "`r" }
+                    default { $step[1].Replace('<Enter>', "`r") }
+                }
+                $bytes = $Encoding.GetBytes($payload)
+                try {
+                    $inputStream.Write($bytes, 0, $bytes.Length)
+                    $inputStream.Flush()
+                } finally {
+                    if ($private) { [Array]::Clear($bytes, 0, $bytes.Length) }
+                }
+            }
 
             if ($step.Count -lt 3) { continue }
             $promptName = $step[2]
-            $prompt = if ($Poweroff) { $PoweroffPrompt } else { $ValidationPrompts[$promptName] }
+            $prompt = if ($Poweroff) {
+                $PoweroffPrompt
+            } elseif ($promptName -in 'password result', 'Admin Shell') {
+                $ValidationPrompts.Main
+            } elseif ($private) {
+                $PasswordPrompts[$promptName] + '[ \t]*:'
+            } else {
+                $ValidationPrompts[$promptName]
+            }
             $responseTimeout = if ($Poweroff) { 30000 } else { 60000 }
             $pattern = '(?:\A|[\r\n])[ \t]*' + $prompt + '[ \t\r\n]*\z'
             $tail = ''
             $response = [Diagnostics.Stopwatch]::StartNew()
             while ($true) {
-                $chunk = Read-DeviceOutput $channels
-                if ($chunk) {
+                $chunk = Read-DeviceOutput $channels -SecretPattern $secretPattern
+                if ($private) {
+                    if ($channels[0].Rejected -or $channels[1].Rejected) { throw $failureMessage }
+                    $normalOutput = $channels[0].Tail -replace $escapePattern, ''
+                    $errorOutput = $channels[1].Tail -replace $escapePattern, ''
+                    if ($promptName -eq 'Admin Shell') {
+                        if ($normalOutput -match $pattern) { break }
+                    } elseif ($promptName -eq 'password result') {
+                        $updated = 'password (?:updated|changed) successfully|password (?:was )?successfully (?:updated|changed)'
+                        if ($normalOutput -match $pattern -or $normalOutput -match $updated -or $errorOutput -match $updated) { break }
+                    } elseif ($normalOutput -match $pattern -or $errorOutput -match $pattern) {
+                        break
+                    }
+                } elseif ($chunk) {
                     $tail += $chunk
                     if ($tail.Length -gt 8192) { $tail = $tail.Substring($tail.Length - 8192) }
                     # Preserve terminal escapes on screen. Strip them only for matching.
-                    $plain = $tail -replace '\x1B(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1B]*(?:\x07|\x1B\\))', ''
+                    $plain = $tail -replace $escapePattern, ''
                     if ($plain -match $pattern) { break }
                 }
-                if ($Process.HasExited -and $null -eq $channels[0].Pending) {
+                if ($Process.HasExited -and $null -eq $channels[0].Pending -and
+                    (-not $private -or $null -eq $channels[1].Pending)) {
+                    # Some devices close the first session after a successful change. Verify separately.
+                    if ($promptName -eq 'password result' -and $Process.ExitCode -eq 0) { break }
                     throw "Plink disconnected while waiting for the $promptName prompt (code $($Process.ExitCode))."
                 }
                 if ($response.ElapsedMilliseconds -ge $responseTimeout) {
-                    throw "Timed out waiting for the $promptName prompt after $($step[1])."
+                    $action = if ($step[1]) { " after $($step[1])" } else { '' }
+                    throw "Timed out waiting for the $promptName prompt$action."
                 }
-                if (-not $chunk -and -not $channels[1].Pending.IsCompleted) { Start-Sleep -Milliseconds 10 }
+                if (-not $chunk -and -not $channels[0].Pending.IsCompleted -and
+                    -not $channels[1].Pending.IsCompleted) { Start-Sleep -Milliseconds 10 }
             }
         }
 
@@ -201,7 +293,7 @@ function Invoke-PromptedDevicePlan($Process, [object[]]$Steps, [Text.Encoding]$E
         $closing = [Diagnostics.Stopwatch]::StartNew()
         $killed = $false
         while (-not $Process.HasExited -or $null -ne $channels[0].Pending -or $null -ne $channels[1].Pending) {
-            $null = Read-DeviceOutput $channels
+            $null = Read-DeviceOutput $channels -SecretPattern $secretPattern
             if ($closing.ElapsedMilliseconds -ge 2000 -and -not $killed -and -not $Process.HasExited) {
                 try { $Process.Kill() } catch [InvalidOperationException] {
                     if (-not $Process.HasExited) { throw }
@@ -213,13 +305,14 @@ function Invoke-PromptedDevicePlan($Process, [object[]]$Steps, [Text.Encoding]$E
                 Start-Sleep -Milliseconds 10
             }
         }
+        if ($private -and ($channels[0].Rejected -or $channels[1].Rejected)) { throw $failureMessage }
     }
 }
 
 function Invoke-DeviceSession {
     param(
         [string]$Ip, [string]$HostKey, [object[]]$Steps, [string]$Current, [string]$New,
-        [ValidateSet('Password', 'Validation', 'Poweroff')][string]$Mode
+        [ValidateSet('Password', 'VerifyPassword', 'Validation', 'Poweroff')][string]$Mode
     )
 
     $process = $null
@@ -248,49 +341,21 @@ function Invoke-DeviceSession {
         $start.FileName = $plink
         $start.Arguments = "-ssh -P 22 -t -batch -noshare -noagent -a -x -hostkey $HostKey -pwfile `"$passwordFile`" admin@$Ip"
         $start.UseShellExecute = $false
+        if ($Mode -eq 'VerifyPassword') {
+            # Require authentication and clear any private-key path inherited from PuTTY defaults.
+            $start.Arguments = '-no-trivial-auth -i "" ' + $start.Arguments
+        }
         $start.RedirectStandardInput = $true
-        if ($Mode -in 'Validation', 'Poweroff') {
-            $start.RedirectStandardOutput = $true
-            $start.RedirectStandardError = $true
-            $start.StandardOutputEncoding = $utf8
-            $start.StandardErrorEncoding = $utf8
-        }
+        $start.RedirectStandardOutput = $true
+        $start.RedirectStandardError = $true
+        $start.StandardOutputEncoding = $utf8
+        $start.StandardErrorEncoding = $utf8
         $process = [Diagnostics.Process]::Start($start)
-        if ($Mode -in 'Validation', 'Poweroff') {
-            try {
-                Invoke-PromptedDevicePlan -Process $process -Steps $Steps -Encoding $utf8 -Poweroff:($Mode -eq 'Poweroff')
-            } finally {
-                $process.StandardOutput.Dispose()
-                $process.StandardError.Dispose()
-            }
-            return
-        }
-        $inputStream = $process.StandardInput.BaseStream
-        foreach ($step in $Steps) {
-            if ($step[0]) { Start-Sleep -Milliseconds $step[0] }
-            if ($process.HasExited) { throw "Plink exited before all input was sent (code $($process.ExitCode))." }
-
-            # Expand placeholders in the template only. Passwords are literal bytes.
-            $payload = switch ($step[1]) {
-                '<Current>' { $Current }
-                '<New><Enter>' { $New + "`r" }
-                default { $step[1].Replace('<Enter>', "`r") }
-            }
-            $bytes = $utf8.GetBytes($payload)
-            try {
-                $inputStream.Write($bytes, 0, $bytes.Length)
-                $inputStream.Flush()
-            } finally {
-                [Array]::Clear($bytes, 0, $bytes.Length)
-            }
-        }
-
-        if (-not $process.WaitForExit(15000)) {
-            Write-Warning 'Input sent. The SSH session stayed open for 15 seconds and will be closed locally. Review device output.'
-        } elseif ($process.ExitCode -ne 0) {
-            Write-Warning "Plink ended with code $($process.ExitCode) after input was sent. Review device output."
-        } else {
-            Write-Host 'SSH session ended. Review device output to verify the result.'
+        try {
+            Invoke-PromptedDevicePlan -Process $process -Steps $Steps -Encoding $utf8 -Mode $Mode -Current $Current -New $New
+        } finally {
+            $process.StandardOutput.Dispose()
+            $process.StandardError.Dispose()
         }
     } finally {
         try {
@@ -356,14 +421,18 @@ while ($true) {
             Write-Host "Preview for $ip. No SSH connection."
             Write-Host 'Live run automatically accepts the target host key for this operation.'
             if ($choice -eq '1') {
-                Write-Host 'Uses the configured initial password and sets the configured production password.'
+                Write-Host 'Change Password sends each hidden response only after the preceding device prompt.'
             } else {
                 Write-Host 'Uses the configured production password.'
             }
             foreach ($step in $steps) {
-                $line = '{0,4} ms  {1}' -f $step[0], $step[1]
+                $payload = if ($step[1]) { $step[1] } else { '<No input>' }
+                $line = '{0,4} ms  {1}' -f $step[0], $payload
                 if ($step.Count -ge 3) { $line += "  [wait for $($step[2]) prompt]" }
                 Write-Host $line
+            }
+            if ($choice -eq '1') {
+                Write-Host 'Then reconnects with the production password and waits for the Admin Shell. Any password echo is redacted.'
             }
             if ($choice -eq '5') {
                 Write-Host 'At the device prompt Performing Power Off... Are you sure [y/N], enter y, n, or press Enter.'
@@ -387,6 +456,12 @@ while ($true) {
         try {
             $hostKey = Get-DeviceHostKey $ip
             Invoke-DeviceSession -Ip $ip -HostKey $hostKey -Steps $steps -Current $current -New $new -Mode $mode
+            if ($mode -eq 'Password') {
+                Write-Host 'Verifying the production password in a new SSH session...'
+                $verification = ,@(0, '', 'Admin Shell')
+                Invoke-DeviceSession -Ip $ip -HostKey $hostKey -Steps $verification -Current $new -New $current -Mode VerifyPassword
+                Write-Host 'Password changed and verified by a new Admin Shell login.'
+            }
             if ($mode -eq 'Validation') {
                 Write-Host "`nValidation commands completed."
                 Write-Host 'You can now capture the device output.'
