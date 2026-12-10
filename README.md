@@ -8,7 +8,9 @@
 
 1. 解压 ZIP。从 [PuTTY 官方下载页](https://www.chiark.greenend.org.uk/~sgtatham/putty/latest.html) 的 **Alternative binary files** 下载与 Windows 架构匹配的独立版 `plink.exe`（一般为 64-bit x86，ARM 设备选 Arm）。把它放到与 `DeviceManagement.bat` 相同的文件夹，无需安装或配置 PATH。
 2. 确认设备在受控生产网络上。在工位电脑上的本地副本中，修改 `DeviceManagement.ps1` 顶部的 `$InitialPassword` 和 `$ProductionPassword`。选项 1 使用默认密码登录并改为生产密码，选项 2–5 使用生产密码登录。
-3. 双击 `DeviceManagement.bat`。启动器使用进程范围的 `RemoteSigned`。如果 Windows 将解压后的脚本标为来自互联网，核对脚本来源和内容后，在 `DeviceManagement.ps1` 的文件属性中选择“解除锁定”（若有此选项）。如电脑由组织管理，以组织的脚本执行策略为准。
+3. 双击 `DeviceManagement.bat`。启动器使用 `-ExecutionPolicy Bypass`，仅为本次启动的 Windows PowerShell 进程设置执行策略，无需管理员权限或更改系统执行策略。公司组策略优先。如果组策略限制脚本或要求签名，请使用公司批准的部署方式。[Microsoft Windows PowerShell 5.1 执行策略说明](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.security/get-executionpolicy?view=powershell-5.1)
+
+迁移时复制完整文件夹。启动器通过 `%SystemRoot%` 找到 Windows PowerShell，通过 `%~dp0` 找到同目录脚本。脚本从自身所在目录加载 `plink.exe`，密码配置在脚本顶部，临时登录文件使用当前用户的 Windows 本地应用数据目录。
 
 ## 菜单
 
