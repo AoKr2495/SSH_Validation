@@ -23,6 +23,7 @@ function Resolve-DeviceIp([string]$InputText) {
 
 # Adjust module patterns here if a firmware version uses a different prompt.
 # Patterns apply to the last output line after terminal escape sequences are removed.
+$PoweroffPrompt = 'Performing Power Off\.\.\.[ \t]+Are you sure[ \t]+\[y/N\][?:]?'
 $ValidationPrompts = @{
     Main = '\[admin@[^\]\r\n]+\]#'
     ctd  = '\[admin@[^\]\r\n]+\]\[ctd\]#'
@@ -31,7 +32,7 @@ $ValidationPrompts = @{
 }
 
 function Get-DeviceSteps([string]$Choice) {
-    # Delay before each write, payload, and (for Validation) prompt expected after the write.
+    # Delay before each write, payload, and optional prompt expected after the write.
     # <Enter> is a single carriage return. Delays remain minimum pacing between writes.
     switch ($Choice) {
         '1' {
@@ -53,7 +54,7 @@ function Get-DeviceSteps([string]$Choice) {
             @(200, 'exit'), @(100, '<Enter>', 'Main')
         }
         '5' {
-            @(1100, '<Enter>'), @(100, '<Enter>'), @(100, 'poweroff<Enter>')
+            @(1100, '<Enter>'), @(100, '<Enter>'), @(100, 'poweroff<Enter>', 'Poweroff')
         }
     }
 }
@@ -90,7 +91,7 @@ function Get-DeviceHostKey([string]$Ip) {
     }
 }
 
-function Read-ValidationOutput($Channels) {
+function Read-DeviceOutput($Channels) {
     # One outstanding read per stream. Consume each chunk once, even during cleanup.
     foreach ($channel in $Channels) {
         if ($null -eq $channel.Pending -or -not $channel.Pending.IsCompleted) { continue }
@@ -112,7 +113,8 @@ function Read-ValidationOutput($Channels) {
     }
 }
 
-function Invoke-ValidationPlan($Process, [object[]]$Steps, [Text.Encoding]$Encoding) {
+function Invoke-PromptedDevicePlan($Process, [object[]]$Steps, [Text.Encoding]$Encoding, [switch]$Poweroff) {
+    $operation = if ($Poweroff) { 'Poweroff' } else { 'Validation' }
     $inputStream = $Process.StandardInput.BaseStream
     $channels = @(
         @{ Reader = $Process.StandardOutput; Buffer = [char[]]::new(4096); IsError = $false; Pending = $null },
@@ -125,8 +127,8 @@ function Invoke-ValidationPlan($Process, [object[]]$Steps, [Text.Encoding]$Encod
         foreach ($step in $Steps) {
             $delay = [Diagnostics.Stopwatch]::StartNew()
             do {
-                $null = Read-ValidationOutput $channels
-                if ($Process.HasExited) { throw "Plink disconnected before Validation completed (code $($Process.ExitCode))." }
+                $null = Read-DeviceOutput $channels
+                if ($Process.HasExited) { throw "Plink disconnected before $operation completed (code $($Process.ExitCode))." }
                 if ($delay.ElapsedMilliseconds -lt $step[0]) { Start-Sleep -Milliseconds 10 }
             } while ($delay.ElapsedMilliseconds -lt $step[0])
 
@@ -136,11 +138,13 @@ function Invoke-ValidationPlan($Process, [object[]]$Steps, [Text.Encoding]$Encod
 
             if ($step.Count -lt 3) { continue }
             $promptName = $step[2]
-            $pattern = '(?:\A|[\r\n])[ \t]*' + $ValidationPrompts[$promptName] + '[ \t\r\n]*\z'
+            $prompt = if ($Poweroff) { $PoweroffPrompt } else { $ValidationPrompts[$promptName] }
+            $responseTimeout = if ($Poweroff) { 30000 } else { 60000 }
+            $pattern = '(?:\A|[\r\n])[ \t]*' + $prompt + '[ \t\r\n]*\z'
             $tail = ''
             $response = [Diagnostics.Stopwatch]::StartNew()
             while ($true) {
-                $chunk = Read-ValidationOutput $channels
+                $chunk = Read-DeviceOutput $channels
                 if ($chunk) {
                     $tail += $chunk
                     if ($tail.Length -gt 8192) { $tail = $tail.Substring($tail.Length - 8192) }
@@ -151,10 +155,37 @@ function Invoke-ValidationPlan($Process, [object[]]$Steps, [Text.Encoding]$Encod
                 if ($Process.HasExited -and $null -eq $channels[0].Pending) {
                     throw "Plink disconnected while waiting for the $promptName prompt (code $($Process.ExitCode))."
                 }
-                if ($response.ElapsedMilliseconds -ge 60000) {
+                if ($response.ElapsedMilliseconds -ge $responseTimeout) {
                     throw "Timed out waiting for the $promptName prompt after $($step[1])."
                 }
                 if (-not $chunk -and -not $channels[1].Pending.IsCompleted) { Start-Sleep -Milliseconds 10 }
+            }
+        }
+
+        if ($Poweroff) {
+            do {
+                if ($Process.HasExited) { throw 'The SSH session ended before shutdown confirmation.' }
+                $confirmation = Read-Host
+                if ($null -eq $confirmation) { return }
+            } while ($confirmation -cnotin '', 'y', 'n')
+
+            if ($Process.HasExited) { throw 'The SSH session ended before shutdown confirmation.' }
+            # The device consumes these as single key presses, with CR for its default.
+            $key = if ($confirmation -eq '') { [byte]13 } else { [byte][char]$confirmation }
+            $inputStream.WriteByte($key)
+            $inputStream.Flush()
+
+            if ($confirmation -ceq 'y') {
+                $disconnect = [Diagnostics.Stopwatch]::StartNew()
+                while (-not $Process.HasExited) {
+                    $null = Read-DeviceOutput $channels
+                    if ($disconnect.ElapsedMilliseconds -ge 30000) {
+                        throw 'SSH did not disconnect within 30 seconds after confirmation. Check the device state.'
+                    }
+                    if (-not $channels[0].Pending.IsCompleted -and -not $channels[1].Pending.IsCompleted) {
+                        Start-Sleep -Milliseconds 10
+                    }
+                }
             }
         }
     } finally {
@@ -165,7 +196,7 @@ function Invoke-ValidationPlan($Process, [object[]]$Steps, [Text.Encoding]$Encod
         $closing = [Diagnostics.Stopwatch]::StartNew()
         $killed = $false
         while (-not $Process.HasExited -or $null -ne $channels[0].Pending -or $null -ne $channels[1].Pending) {
-            $null = Read-ValidationOutput $channels
+            $null = Read-DeviceOutput $channels
             if ($closing.ElapsedMilliseconds -ge 2000 -and -not $killed -and -not $Process.HasExited) {
                 try { $Process.Kill() } catch [InvalidOperationException] {
                     if (-not $Process.HasExited) { throw }
@@ -213,16 +244,16 @@ function Invoke-DeviceSession {
         $start.Arguments = "-ssh -P 22 -t -batch -noshare -noagent -a -x -hostkey $HostKey -pwfile `"$passwordFile`" admin@$Ip"
         $start.UseShellExecute = $false
         $start.RedirectStandardInput = $true
-        if ($Mode -eq 'Validation') {
+        if ($Mode -in 'Validation', 'Poweroff') {
             $start.RedirectStandardOutput = $true
             $start.RedirectStandardError = $true
             $start.StandardOutputEncoding = $utf8
             $start.StandardErrorEncoding = $utf8
         }
         $process = [Diagnostics.Process]::Start($start)
-        if ($Mode -eq 'Validation') {
+        if ($Mode -in 'Validation', 'Poweroff') {
             try {
-                Invoke-ValidationPlan -Process $process -Steps $Steps -Encoding $utf8
+                Invoke-PromptedDevicePlan -Process $process -Steps $Steps -Encoding $utf8 -Poweroff:($Mode -eq 'Poweroff')
             } finally {
                 $process.StandardOutput.Dispose()
                 $process.StandardError.Dispose()
@@ -247,20 +278,6 @@ function Invoke-DeviceSession {
             } finally {
                 [Array]::Clear($bytes, 0, $bytes.Length)
             }
-        }
-
-        if ($Mode -eq 'Poweroff') {
-            if ($process.HasExited) { throw 'The SSH session ended before shutdown confirmation.' }
-            Write-Host ''
-            $confirmation = Read-Host "After the device displays its shutdown prompt, type y to confirm shutdown of $Ip, or press Enter to cancel"
-            if ($confirmation -cne 'y') {
-                Write-Host 'Shutdown confirmation cancelled.'
-                return
-            }
-            if ($process.HasExited) { throw 'The SSH session ended before shutdown confirmation.' }
-            # The operator supplies the confirmation byte. The device reads it without a line ending.
-            $inputStream.WriteByte([byte][char]$confirmation)
-            $inputStream.Flush()
         }
 
         if (-not $process.WaitForExit(15000)) {
@@ -344,7 +361,8 @@ while ($true) {
                 Write-Host $line
             }
             if ($choice -eq '5') {
-                Write-Host 'Live run requires manual y at the device shutdown prompt.'
+                Write-Host 'At the device prompt Performing Power Off... Are you sure [y/N], enter y, n, or press Enter.'
+                Write-Host 'Live run forwards only the operator input. After y it waits for SSH to disconnect.'
             }
             continue
         }
@@ -359,7 +377,6 @@ while ($true) {
         }
         if ($choice -eq '5') {
             $mode = 'Poweroff'
-            Write-Warning "Poweroff can shut down $ip. Confirm only after the device displays its shutdown prompt."
         }
 
         try {
