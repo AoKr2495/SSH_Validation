@@ -170,9 +170,14 @@ function Invoke-PromptedDevicePlan($Process, [object[]]$Steps, [Text.Encoding]$E
             } while ($confirmation -cnotin '', 'y', 'n')
 
             if ($Process.HasExited) { throw 'The SSH session ended before shutdown confirmation.' }
-            # The device consumes these as single key presses, with CR for its default.
-            $key = if ($confirmation -eq '') { [byte]13 } else { [byte][char]$confirmation }
-            $inputStream.WriteByte($key)
+            # Submit confirmation as a complete line on this Plink process's input pipe.
+            $reply = switch ($confirmation) {
+                'y' { "y`r" }
+                'n' { 'n' }
+                default { "`r" }
+            }
+            $bytes = $Encoding.GetBytes($reply)
+            $inputStream.Write($bytes, 0, $bytes.Length)
             $inputStream.Flush()
 
             if ($confirmation -ceq 'y') {
@@ -362,7 +367,7 @@ while ($true) {
             }
             if ($choice -eq '5') {
                 Write-Host 'At the device prompt Performing Power Off... Are you sure [y/N], enter y, n, or press Enter.'
-                Write-Host 'Live run forwards only the operator input. After y it waits for SSH to disconnect.'
+                Write-Host 'Manual y sends y plus CR to the current session, then waits for SSH to disconnect.'
             }
             continue
         }

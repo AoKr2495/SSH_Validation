@@ -40,12 +40,12 @@
 
 ## Poweroff
 
-Poweroff 建立独立 Plink 会话，发送两次初始 Enter 和 `poweroff`，最多等待 30 秒识别设备的原生确认提示。工具只在识别该提示后读取操作者输入，并转发单个 `y`、`n` 或回车。取消时结束本地会话。输入 `y` 后最多等待 30 秒让 SSH 断开，再清理本地进程并返回当前 IP 的菜单。SSH 断开本身无法确认设备已关机。
+Poweroff 建立独立 Plink 会话，发送两次初始 Enter 和 `poweroff`，最多等待 30 秒识别设备的原生确认提示。工具只在识别该提示后读取操作者输入。操作者确认时，工具将 `y` 和回车（CR）一起写入当前 Plink 会话并立即刷新输入流。取消仍发送 `n` 或单独的回车，然后结束本地会话。输入 `y` 后最多等待 30 秒让 SSH 断开，再清理本地进程并返回当前 IP 的菜单。SSH 断开本身无法确认设备已关机。
 
 ## 验证
 
 如需在 Windows 上离线查看实际的命令计划，请在解压目录的命令提示符运行 `DeviceManagement.bat -Preview`。预览可用于检查 IP 补全、菜单、每一步输入、最短等待时间和预期提示符，需要退出时在 IP 提示处输入 `Q`。预览无需 Plink、密码或设备连接。
 
-已在 macOS 上使用 PowerShell 7 和模拟 Plink 检查慢速网络信息、无换行和分段提示符、延迟退出、输出读完后再等待截图、断线和超时、连续验证不同 IP、改密，以及 Poweroff 原生提示分段到达、手动确认、取消和超时。Windows PowerShell 5.1、Windows 控制台及真机提示符仍需现场验证。
+已在 macOS 上使用 PowerShell 7 和模拟 Plink 检查慢速网络信息、无换行和分段提示符、延迟退出、输出读完后再等待截图、断线和超时、连续验证不同 IP、改密，以及 Poweroff 原生提示分段到达、手动确认的 `y` + CR 字节序列、取消和超时。Windows PowerShell 5.1、Windows 控制台及真机提示符仍需现场验证。
 
 参考 [Plink 命令行手册](https://the.earth.li/~sgtatham/putty/latest/htmldoc/Chapter7.html)。
