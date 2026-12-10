@@ -21,27 +21,36 @@ function Resolve-DeviceIp([string]$InputText) {
     return $value
 }
 
+# Adjust module patterns here if a firmware version uses a different prompt.
+# Patterns apply to the last output line after terminal escape sequences are removed.
+$ValidationPrompts = @{
+    Main = '\[admin@[^\]\r\n]+\]#'
+    ctd  = '\[admin@[^\]\r\n]+\]\[ctd\]#'
+    sra  = '(?:\[admin@[^\]\r\n]+\](?:\[[^\]\r\n]+\])+#|sra(?:[ /._-][\w .-]+)?[>#])'
+    xsa  = '(?:\[admin@[^\]\r\n]+\](?:\[[^\]\r\n]+\])+#|xsa(?:[ /._-][\w .-]+)?[>#])'
+}
+
 function Get-DeviceSteps([string]$Choice) {
-    # Each row gives the delay before a write, followed by its payload.
-    # <Enter> is a single carriage return. Delays are in milliseconds.
+    # Delay before each write, payload, and (for Validation) prompt expected after the write.
+    # <Enter> is a single carriage return. Delays remain minimum pacing between writes.
     switch ($Choice) {
         '1' {
             @(1200, '<Enter>'), @(0, '<Current>'), @(300, '<Enter>'),
             @(300, '<New><Enter>'), @(300, '<New><Enter>'), @(300, '<Enter>')
         }
         '2' {
-            @(1100, '<Enter>'), @(100, 'time show local<Enter>'),
-            @(100, 'network show<Enter>'), @(100, 'ctd<Enter>'),
-            @(100, 'version<Enter>'), @(100, 'exit<Enter>')
+            @(1100, '<Enter>', 'Main'), @(100, 'time show local<Enter>', 'Main'),
+            @(100, 'network show<Enter>', 'Main'), @(100, 'ctd<Enter>', 'ctd'),
+            @(100, 'version<Enter>', 'ctd'), @(100, 'exit<Enter>', 'Main')
         }
         { $_ -in '3', '4' } {
             $module = if ($Choice -eq '3') { 'sra' } else { 'xsa' }
-            @(1100, '<Enter>'), @(100, '<Enter>'),
-            @(100, 'time show local'), @(100, '<Enter>'),
-            @(200, 'network show'), @(100, '<Enter>'),
-            @(200, $module), @(100, '<Enter>'),
-            @(200, 'get_config -k shingimel'), @(100, '<Enter>'),
-            @(200, 'exit'), @(100, '<Enter>')
+            @(1100, '<Enter>'), @(100, '<Enter>', 'Main'),
+            @(100, 'time show local'), @(100, '<Enter>', 'Main'),
+            @(200, 'network show'), @(100, '<Enter>', 'Main'),
+            @(200, $module), @(100, '<Enter>', $module),
+            @(200, 'get_config -k shingimel'), @(100, '<Enter>', $module),
+            @(200, 'exit'), @(100, '<Enter>', 'Main')
         }
         '5' {
             @(1100, '<Enter>'), @(100, '<Enter>'), @(100, 'poweroff<Enter>')
@@ -81,6 +90,96 @@ function Get-DeviceHostKey([string]$Ip) {
     }
 }
 
+function Read-ValidationOutput($Channels) {
+    # One outstanding read per stream. Consume each chunk once, even during cleanup.
+    foreach ($channel in $Channels) {
+        if ($null -eq $channel.Pending -or -not $channel.Pending.IsCompleted) { continue }
+        $count = $channel.Pending.GetAwaiter().GetResult()
+        if ($count -eq 0) {
+            $channel.Pending = $null
+            continue
+        }
+        $chunk = [string]::new($channel.Buffer, 0, $count)
+        $channel.Pending = $channel.Reader.ReadAsync($channel.Buffer, 0, $channel.Buffer.Length)
+        if ($channel.IsError) {
+            [Console]::Error.Write($chunk)
+            [Console]::Error.Flush()
+        } else {
+            [Console]::Out.Write($chunk)
+            [Console]::Out.Flush()
+            $chunk
+        }
+    }
+}
+
+function Invoke-ValidationPlan($Process, [object[]]$Steps, [Text.Encoding]$Encoding) {
+    $inputStream = $Process.StandardInput.BaseStream
+    $channels = @(
+        @{ Reader = $Process.StandardOutput; Buffer = [char[]]::new(4096); IsError = $false; Pending = $null },
+        @{ Reader = $Process.StandardError; Buffer = [char[]]::new(4096); IsError = $true; Pending = $null }
+    )
+    try {
+        foreach ($channel in $channels) {
+            $channel.Pending = $channel.Reader.ReadAsync($channel.Buffer, 0, $channel.Buffer.Length)
+        }
+        foreach ($step in $Steps) {
+            $delay = [Diagnostics.Stopwatch]::StartNew()
+            do {
+                $null = Read-ValidationOutput $channels
+                if ($Process.HasExited) { throw "Plink disconnected before Validation completed (code $($Process.ExitCode))." }
+                if ($delay.ElapsedMilliseconds -lt $step[0]) { Start-Sleep -Milliseconds 10 }
+            } while ($delay.ElapsedMilliseconds -lt $step[0])
+
+            $bytes = $Encoding.GetBytes($step[1].Replace('<Enter>', "`r"))
+            $inputStream.Write($bytes, 0, $bytes.Length)
+            $inputStream.Flush()
+
+            if ($step.Count -lt 3) { continue }
+            $promptName = $step[2]
+            $pattern = '(?:\A|[\r\n])[ \t]*' + $ValidationPrompts[$promptName] + '[ \t\r\n]*\z'
+            $tail = ''
+            $response = [Diagnostics.Stopwatch]::StartNew()
+            while ($true) {
+                $chunk = Read-ValidationOutput $channels
+                if ($chunk) {
+                    $tail += $chunk
+                    if ($tail.Length -gt 8192) { $tail = $tail.Substring($tail.Length - 8192) }
+                    # Preserve terminal escapes on screen. Strip them only for matching.
+                    $plain = $tail -replace '\x1B(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1B]*(?:\x07|\x1B\\))', ''
+                    if ($plain -match $pattern) { break }
+                }
+                if ($Process.HasExited -and $null -eq $channels[0].Pending) {
+                    throw "Plink disconnected while waiting for the $promptName prompt (code $($Process.ExitCode))."
+                }
+                if ($response.ElapsedMilliseconds -ge 60000) {
+                    throw "Timed out waiting for the $promptName prompt after $($step[1])."
+                }
+                if (-not $chunk -and -not $channels[1].Pending.IsCompleted) { Start-Sleep -Milliseconds 10 }
+            }
+        }
+    } finally {
+        # Close only this local SSH session, and keep reading through end of stream.
+        try { $inputStream.Close() } catch [IO.IOException] {
+            if (-not $Process.HasExited) { throw }
+        }
+        $closing = [Diagnostics.Stopwatch]::StartNew()
+        $killed = $false
+        while (-not $Process.HasExited -or $null -ne $channels[0].Pending -or $null -ne $channels[1].Pending) {
+            $null = Read-ValidationOutput $channels
+            if ($closing.ElapsedMilliseconds -ge 2000 -and -not $killed -and -not $Process.HasExited) {
+                try { $Process.Kill() } catch [InvalidOperationException] {
+                    if (-not $Process.HasExited) { throw }
+                }
+                $killed = $true
+            }
+            if ($closing.ElapsedMilliseconds -ge 7000) { throw 'Timed out draining Plink output. Review the output captured so far.' }
+            if (-not $channels[0].Pending.IsCompleted -and -not $channels[1].Pending.IsCompleted) {
+                Start-Sleep -Milliseconds 10
+            }
+        }
+    }
+}
+
 function Invoke-DeviceSession {
     param(
         [string]$Ip, [string]$HostKey, [object[]]$Steps, [string]$Current, [string]$New,
@@ -114,7 +213,22 @@ function Invoke-DeviceSession {
         $start.Arguments = "-ssh -P 22 -t -batch -noshare -noagent -a -x -hostkey $HostKey -pwfile `"$passwordFile`" admin@$Ip"
         $start.UseShellExecute = $false
         $start.RedirectStandardInput = $true
+        if ($Mode -eq 'Validation') {
+            $start.RedirectStandardOutput = $true
+            $start.RedirectStandardError = $true
+            $start.StandardOutputEncoding = $utf8
+            $start.StandardErrorEncoding = $utf8
+        }
         $process = [Diagnostics.Process]::Start($start)
+        if ($Mode -eq 'Validation') {
+            try {
+                Invoke-ValidationPlan -Process $process -Steps $Steps -Encoding $utf8
+            } finally {
+                $process.StandardOutput.Dispose()
+                $process.StandardError.Dispose()
+            }
+            return
+        }
         $inputStream = $process.StandardInput.BaseStream
         foreach ($step in $Steps) {
             if ($step[0]) { Start-Sleep -Milliseconds $step[0] }
@@ -133,19 +247,6 @@ function Invoke-DeviceSession {
             } finally {
                 [Array]::Clear($bytes, 0, $bytes.Length)
             }
-        }
-
-        if ($Mode -eq 'Validation') {
-            Write-Host ''
-            $null = Read-Host 'Review or capture the device output, then press Enter to return to the menu'
-            if (-not $process.HasExited) {
-                $inputStream.Close()
-                if (-not $process.WaitForExit(2000)) { return }
-            }
-            if ($process.ExitCode -ne 0) {
-                Write-Warning "Plink ended with code $($process.ExitCode). Review device output."
-            }
-            return
         }
 
         if ($Mode -eq 'Poweroff') {
@@ -237,7 +338,11 @@ while ($true) {
             } else {
                 Write-Host 'Uses the configured production password.'
             }
-            foreach ($step in $steps) { Write-Host ('{0,4} ms  {1}' -f $step[0], $step[1]) }
+            foreach ($step in $steps) {
+                $line = '{0,4} ms  {1}' -f $step[0], $step[1]
+                if ($step.Count -ge 3) { $line += "  [wait for $($step[2]) prompt]" }
+                Write-Host $line
+            }
             if ($choice -eq '5') {
                 Write-Host 'Live run requires manual y at the device shutdown prompt.'
             }
@@ -260,8 +365,18 @@ while ($true) {
         try {
             $hostKey = Get-DeviceHostKey $ip
             Invoke-DeviceSession -Ip $ip -HostKey $hostKey -Steps $steps -Current $current -New $new -Mode $mode
+            if ($mode -eq 'Validation') {
+                Write-Host "`nValidation commands completed."
+                Write-Host 'You can now capture the device output.'
+            }
         } catch {
+            Write-Host ''
             Write-Warning $_.Exception.Message
+            if ($mode -eq 'Validation') { Write-Host 'You can capture the device output received so far.' }
+        }
+        if ($mode -eq 'Validation') {
+            Write-Host 'Press ENTER to return to the menu...'
+            $null = Read-Host
         }
     }
 }
